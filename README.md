@@ -1,132 +1,122 @@
 # finance-credit-agent
 
-**Current checkpoint — 2026-09-18 (SGT):** common Qwen3-4B SFT initialization and several
-Train-only M1/M2 learning comparisons are complete; a stable M2 performance advantage has not been
-established. The four-update common invalid-action penalty comparison is implemented, but its GPU
-queue ended with `WAIT_TIMEOUT` before training started: **0/164 trajectories**, no new training
-result. See the [local run status](runs/m2-common-validity-penalty-20260917/LIVE_STATUS.md);
-the dated handoff below retains its earlier backup-time snapshot.
+An open, reproducible reinforcement learning (RL) research scaffold. It investigates whether
+finance-native **step-level credit assignment** improves a multi-step tool-using LLM agent over
+outcome-only **GRPO** and terminal-outcome **StepPO**.
 
-**New collaborator:** start with the
-[current handoff](docs/2026-09-17_PROJECT_BACKUP_HANDOFF.md) and [document index](docs/README.md).
-The [experiment handoff](docs/EXPERIMENT_HANDOFF.md) retains setup and earlier phase summaries.
-[Small result snapshots](docs/results/2026-09-17-backup/README.md) are included in Git;
-model weights, raw data, and full execution directories remain on the server.
+> **Research scope:** This repository is an academic RL research framework for credit assignment,
+> point-in-time leakage prevention, and statistical evaluation under a limited interaction budget.
+> It is not a live or commercial trading system. Intermediate results are research observations. Do
+> not interpret them as evidence of market trading profits.
 
-For day-to-day work between the two maintainers, see
-[`docs/COLLABORATION.md`](docs/COLLABORATION.md). GitHub automatically publishes a readable report
-when a pull request changes and when a change reaches `main`.
+## What is implemented
 
-Research scaffold for testing whether finance-native **step-level credit assignment** improves a
-tool-using trading agent over outcome-only GRPO and terminal-outcome StepPO. The project composes
-with [Agent-R1](https://github.com/AgentR1/Agent-R1) as a locked submodule, keeps local extensions
-outside that upstream submodule, and treats look-ahead leakage prevention as the first executable
-requirement.
+- **Point-in-time tool environment:** Historical market observations pass a strict
+  `available_at <= as_of` gate. The shared `PortfolioLedger` applies next-open execution, commission,
+  and slippage to agents and baselines.
+- **Agent-R1 / StepPO integration:** The project uses a locked
+  [Agent-R1](https://github.com/AgentR1/Agent-R1) submodule. Local extensions keep trainer changes
+  outside the upstream code.
+- **M1 and M2 screening:** M1 distributes a terminal financial score across realized steps with
+  exact reward conservation. M2 adds session-aligned sibling action-family credit to the actor
+  advantage after GAE.
+- **Reproducibility controls:** Frozen run contracts, SHA-256 data manifests, leakage and
+  determinism checks, and structured run evidence.
 
-The proposed formal comparison ladder below comes from [`RESEARCH_BRIEF.md`](RESEARCH_BRIEF.md)
-and [`EVAL_PROTOCOL.md`](EVAL_PROTOCOL.md); it is not a completed formal comparison. Those documents
-retain historical method proposals, including state/regime conditioning. The implemented M2
-screening mechanism is described separately below and in the
-[M2 screening specification](M2_V1_PREREGISTRATION.md), which is not a final preregistration.
+## Experimental ladder and M2 mechanism
 
-| Configuration | Upstream optimizer | Reward/credit signal and role |
-|---|---|---|
-| A1 | GRPO (`adv_estimator=grpo`) | Original episode return, emitted only at trajectory end |
-| A2 | Agent-R1 StepPO (`adv_estimator=gae`, critic + GSPO loss) | Terminal-only net return, matching A1's external reward timeline |
-| A3-M0 | The same StepPO setup as A2 | Terminal-only `A_fin`; terminal-objective control |
-| A3-M1 | The same StepPO setup as A2 | Conserved `A_fin / T` immediate rewards; reward-timing control and M2 matched baseline |
-| A3-M2 | The same StepPO setup as A2 | M1 base rewards plus an actor-only `eta * S` residual after GAE; candidate main method |
+The proposed formal comparison is:
 
-The current screening runtime implements terminal-only A2; the legacy dense-reward A2 entrypoint
-is a separate supplementary baseline. M0 belongs to the proposed formal ladder, not the current
-screening arm set. M3 remains a future counterfactual route requiring its own preregistration and
-schedule-matched sham control; it is not enabled by the current experiments.
+| Arm | External training reward | Role |
+| :--- | :--- | :--- |
+| **`A1`** | Terminal net return | Outcome-only GRPO reference |
+| **`A2`** | The same terminal net return | Critic + GAE + GSPO StepPO control |
+| **`A3-M0`** | Terminal financial score `A_fin` | Terminal-objective control |
+| **`A3-M1`** | Conserved immediate rewards `A_fin / T` | Reward-timing control and required M2 baseline |
+| **`A3-M2`** | The same M1 base rewards, plus actor-only post-GAE `eta * S` | Candidate step-level credit method |
 
-M1 is frozen as **uniform immediate-step reward v1**. For a completed trajectory with `T` realized
-Agent-R1 interaction steps, the terminal `A_fin` is retroactively assigned as immediate rewards
-`r_t = A_fin / T`; the final step absorbs floating-point residual so the rewards sum exactly to
-`A_fin`. These values are StepPO inputs, not direct or uniformly broadcast optimizer advantages;
-StepPO subsequently computes advantages with step-level GAE. A3-M1 must receive a formal,
-budget-matched run as the required reward-shaping ablation, but it cannot serve as A3-main.
+This table specifies the proposed formal comparison. The screening runtime implements terminal-only
+A2 and paired M1/M2 screening. A3-M0 is not part of the current screening, and the formal five-arm
+comparison is incomplete. State/regime conditioning and counterfactual credit remain research
+directions.
 
-**Implemented M2: session-aligned sibling action-family credit.**
-[`src/rewards/sibling_credit.py`](src/rewards/sibling_credit.py) aligns four sibling trajectories
-from the same episode occurrence and policy snapshot by decision session. Within each session,
-it pools terminal financial scores by the advancing action family (`buy`, `sell`, `hold`, or
-`abstain`):
+**Implemented M2 pools session-aligned siblings by action family.** Four trajectories from the same
+episode occurrence and policy snapshot are aligned by advancing decision session. At each session,
+M2 groups `buy`, `sell`, `hold`, and `abstain` actions:
 
 ```text
-S_t = mean(Y of siblings choosing action family a_t) - mean(Y of all four siblings)
+S_t = mean(Y among siblings choosing action family a_t) - mean(Y across all four siblings)
 U_t = StepPO-GAE(M1 base rewards, critic values)
 A_t = Whiten_step(U_t + eta * S_t)
 ```
 
-Current screening uses terminal score `Y` from the separately calibrated
-[`benchmark_scale_v2` scorer](src/rewards/screening.py), with conserved `Y / T` base rewards for
-M1/M2. This scorer has a different definition from the formal ladder's original `A_fin`.
-[`src/agents/screening_runtime.py`](src/agents/screening_runtime.py) adds the residual after GAE
-and whitens once over real steps in the logical rollout batch before the GSPO actor update.
-The residual does not enter rewards or critic returns and is not passed through a second GAE.
-It is zero when all four siblings choose the same action family, and on `retrieve`, `compute`,
-and invalid steps. These steps still retain their base GAE signal.
+The diversity gate requires at least two legal advancing action families in a session. The residual
+is zero on `retrieve`, `compute`, and invalid steps, and when all siblings choose the same action
+family. These steps keep their M1/GAE signal. `S` does not enter rewards or critic targets, and it is
+not passed through GAE a second time. The signal groups actions by family. It does not condition on
+the full portfolio state, stock symbols, or target weights. It is a relative terminal-outcome signal,
+not an identified causal contribution.
 
-Grouping does not match portfolio state or market regime, and action families do not distinguish
-stock symbols or target weights. Siblings may reach different portfolio states on the same session;
-this is a relative outcome signal, not an identified causal or counterfactual contribution. The
-legacy state/regime allocation facade and M3 information-credit interface remain unimplemented
-research routes, separate from the working M2 screening runtime.
+Current screening uses terminal score `Y` from the
+[`benchmark_scale_v2` scorer](src/rewards/screening.py) and conserved `Y / T` base rewards. This `Y`
+has a different definition from the formal ladder's `A_fin`. The implementation is in
+[`src/agents/screening_runtime.py`](src/agents/screening_runtime.py) and
+[`src/rewards/sibling_credit.py`](src/rewards/sibling_credit.py).
 
-The latest completed [Train learning comparison](docs/2026-09-15_M2_TRAIN_COVERAGE_REPORT.md)
-started M1/M2 from the same Qwen3-4B SFT initialization, used `eta=0.25` for M2, and completed
-eight actor/critic updates per arm: **128 training + 180 evaluation trajectories, all complete**.
-Evaluation used four fixed Train windows and one training seed; final M2 greedy net return exceeded
-M1 and SFT, while its sampled net return remained below SFT. These results do not establish stable
-M2 superiority or replace formal Valid/OOS evaluation. The subsequent
-[common invalid-action penalty experiment](docs/2026-09-17_M2_COMMON_VALIDITY_PENALTY_PLAN.md)
-adds the same reward penalty to both arms' GAE and critic targets while retaining the original
-financial `Y` for M2's residual; it has no GPU training result.
+## Completed stages and current limits
 
-The legacy A3-M1 runtime fails closed on empty or truncated trajectories and records one JSONL
-credit record per completed trajectory. The launcher validates finite `A_fin`, the actual rewritten
-step rewards, exact conservation, non-zero Train/Valid signals, and one-to-one trajectory identity
-agreement with the deterministic rollout-seed evidence. Current M2 screening additionally validates
-complete four-sibling/session groups, records GAE/residual diagnostics, and validates actual
-actor-loss advantages through separate runtime/probe hooks; the legacy reward-allocation facade
-does not implement that mechanism.
+- **A3-M1 wiring smoke:** One real H100 trainer step completed with critic and actor updates,
+  followed by validation. This confirmed optimizer wiring. See the
+  [2026-09-02 report](docs/2026-09-02_H100_A3_M1_WIRING_SMOKE_RESULTS.md).
+- **Latest recorded GPU pilot — 2026-10-04:** M1 and M2 each completed two training updates and
+  final Train evaluation. All 72 planned trajectories completed. M2's mean net return exceeded M1
+  by `0.0830` percentage points in greedy evaluation and `0.0948` percentage points in sampled
+  evaluation. The pilot used one seed and Train windows. It started from a common SFT v3 checkpoint,
+  but did not evaluate the standalone SFT policy. It also did not include A1 or formal Valid/Test
+  evaluation. These results do not establish a stable M2 advantage. See the
+  [full report](docs/2026-10-04_M2_GPU_HANDOFF_PILOT.md) and
+  [saved evidence snapshot](docs/results/2026-10-04-backup/README.md).
+- **Next recorded step:** Prepare the four-round common invalid-action penalty comparison. The
+  October 4 handoff reports that this follow-up had not started.
+- **Artifact scope:** Model weights, optimizer states, raw data, and full rollout collections remain
+  outside Git. The repository contains selected evidence snapshots and hashes. A source checkout
+  alone does not restore a completed training run.
 
-The earlier A3-M1 single-H100 wiring smoke passed on 2026-09-02. The accepted run executed
-one real trainer step with a critic update, an actor update, and post-update validation; all three
-Train/Valid trajectories conserved `A_fin` exactly and Final OOS remained closed. See
-[`docs/2026-09-02_H100_A3_M1_WIRING_SMOKE_RESULTS.md`](docs/2026-09-02_H100_A3_M1_WIRING_SMOKE_RESULTS.md)
-for the exact code identity, implementation changes, evidence hashes, and limitations. This is not a
-formal A3-M1 result and does not unblock A3-main.
+## Reproducibility and data boundaries
 
-A finance-native credit-assignment claim additionally requires A3-main to pass a preregistered M1
-superiority gate under the same model, data, StepPO optimizer, seed set, hyperparameter-selection
-rules, and budget accounting as A3-M1. The exact superiority statistic remains to be frozen by the
-two collaborators before formal training; no value is selected here. Beating A1/A2 without beating
-A3-M1 supports at most an `A_fin`/reward-shaping result, not the credit-assignment claim.
-
-## Reproducibility pins
-
-- Agent-R1 gitlink: `b124aa46534cbf2fb8bc8af11405774984c42ac7` (2026-07-21). This untagged
-  default-branch commit contains StepPO and was explicitly approved in the 2026-08-24 protocol
-  amendment; the only tag, `v0.1.0`, does not contain StepPO.
-- StepPO paper/specification pin: [arXiv:2604.18401v4](https://arxiv.org/abs/2604.18401v4)
-  (2026-06-21). This citation pin fixes the referenced method semantics; it does not replace the
-  executable Agent-R1 commit pin above.
-- verl: exactly `0.7.0`, following Agent-R1. Do not upgrade it independently.
-- StockBench OOS source: [`ChenYXxxx/stockbench`](https://github.com/ChenYXxxx/stockbench),
-  repo commit `ce8b2b3483590646ad3b650ac8221f43f76fd091`, storage tree
-  `f9553f735d6bd2d797541bec519cbd8028adee40`. Its 1,660-file OOS raw-manifest SHA-256 is
-  `8b48fc7d50f4ecdbc49e920eb83d72df02b9a56d4365bce7f0db6bb4a342bd1f`.
-  The 83-line canonical XNYS session list has SHA-256
-  `d272656019d9f7a856444ac903a7a6da9d5377987214d00691600b655df56860`.
+- **Upstream stack:** Agent-R1 submodule commit `b124aa46534cbf2fb8bc8af11405774984c42ac7`
+  (2026-07-21); `verl` exactly `0.7.0`. Do not edit `third_party/` or upgrade the GPU stack
+  independently.
+- **StepPO method reference:** [arXiv:2604.18401v4](https://arxiv.org/abs/2604.18401v4)
+  (2026-06-21). This citation fixes the referenced method; the Agent-R1 commit fixes the executable
+  implementation.
+- **Final OOS source:** [`ChenYXxxx/stockbench`](https://github.com/ChenYXxxx/stockbench), repository
+  commit `ce8b2b3483590646ad3b650ac8221f43f76fd091`, storage tree
+  `f9553f735d6bd2d797541bec519cbd8028adee40`. The 1,660-file OOS raw-manifest SHA-256 is
+  `8b48fc7d50f4ecdbc49e920eb83d72df02b9a56d4365bce7f0db6bb4a342bd1f`; the 83-session XNYS list
+  SHA-256 is `d272656019d9f7a856444ac903a7a6da9d5377987214d00691600b655df56860`.
+- **Temporal leakage:** Every market observation enforces `available_at <= as_of`. News and
+  unaudited current-fundamentals caches are disabled. Git ignores local `.env` files; keep API
+  credentials in those files.
+- **Shared accounting and splits:** `PortfolioLedger` applies the same next-open fills, commission,
+  and slippage to agents and baselines. Final OOS uses the pinned StockBench source and remains
+  closed to training and tuning.
 
 Every training command injects `agent_r1_commit`, `repo_commit`, and `data_version` into the Hydra
-configuration and writes structured local evidence under `runs/<run_id>/`. Formal training refuses
-a dirty/uncommitted repository; the exact hash-bound G1 smoke records dirty state but is intended to
-run from a clean GitHub checkout.
+configuration and writes structured evidence under `runs/<run_id>/`. Formal training refuses a dirty
+or uncommitted repository.
+
+## Where to start
+
+- [`RESEARCH_BRIEF.md`](RESEARCH_BRIEF.md) — research question, method ladder, and evidence boundaries.
+- [`EVAL_PROTOCOL.md`](EVAL_PROTOCOL.md) — data splits, baselines, statistical tests, and stop/go rules.
+- [`M2_V1_PREREGISTRATION.md`](M2_V1_PREREGISTRATION.md) — M2 screening specification and analysis
+  plan; discussion draft.
+- [`PAPER_MATRIX.md`](PAPER_MATRIX.md) — experiment registry for baselines, RL runs, and ablations.
+- [`docs/COLLABORATION.md`](docs/COLLABORATION.md) — maintainer workflow and handoff conventions.
+- [`docs/2026-10-04_M2_GPU_HANDOFF_PILOT.md`](docs/2026-10-04_M2_GPU_HANDOFF_PILOT.md) — latest
+  recorded GPU pilot.
+- [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) — current progress and next step.
 
 ## Project map
 
